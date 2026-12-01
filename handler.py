@@ -49,15 +49,35 @@ def build(inp, video_name, photo_name):
     w["2"]["inputs"]["image"] = photo_name
     w["5"]["inputs"]["video"] = video_name
     w["68"]["inputs"]["value"] = not bool(inp.get("lip_sync"))
-    note = (inp.get("note") or "").strip()
+    note = (inp.get("note") or "").strip()[:600]
     if note:
+        text = NOTE_PREFIX + note
+        # 1) Ke AI penulis adegan, supaya adegan ikut menyebutnya.
         w["99"] = {
             "class_type": "StringConcatenate",
-            "inputs": {"string_a": ["43", 1], "string_b": NOTE_PREFIX + note[:600] + " Mention this clearly in every shot.", "delimiter": "\n\n"},
-            "_meta": {"title": "Catatan template "},
+            "inputs": {"string_a": ["43", 1], "string_b": text + " Mention this clearly in every shot.", "delimiter": "\n\n"},
+            "_meta": {"title": "Catatan template (penulis adegan)"},
         }
         w["44"]["inputs"]["prompt"] = ["99", 0]
+        # 2) Langsung ke perintah video tiap potongan. Penulis adegan kadang membuang benda kecil (mis. rokok)
+        #    karena aturannya melarang menyebut aksesori, jadi catatan juga ditempel apa adanya di sini.
+        w["98"] = {
+            "class_type": "StringConcatenate",
+            "inputs": {"string_a": ["45", 0], "string_b": text, "delimiter": "\n"},
+            "_meta": {"title": "Catatan template (perintah video)"},
+        }
+        w["30"]["inputs"]["prompt"] = ["98", 0]
+        w["46"]["inputs"]["source"] = ["98", 0]
     return w
+
+
+def prompts_of(h):
+    """Teks perintah video tiap potongan (dari node pratinjau 46) — untuk memeriksa hasil."""
+    out = []
+    for v in (h.get("outputs", {}).get("46") or {}).values():
+        if isinstance(v, list):
+            out += [x for x in v if isinstance(x, str)]
+    return [x[-1500:] for x in out][:4]
 
 
 def download(url, path):
@@ -117,7 +137,7 @@ def handler(job):
         with open(out, "rb") as f:
             put = requests.put(inp["upload_url"], data=f, headers={"Content-Type": "video/mp4"}, timeout=300)
         put.raise_for_status()
-        result = {"ok": True, "seconds": int(time.time() - t0), "boot_seconds": BOOT_SECONDS if first_job else 0, "gpu": GPU}
+        result = {"ok": True, "seconds": int(time.time() - t0), "boot_seconds": BOOT_SECONDS if first_job else 0, "gpu": GPU, "prompts": prompts_of(h)}
         first_job = False
         cleanup([video_path, photo_path, out])
         return result
