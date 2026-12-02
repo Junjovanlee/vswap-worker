@@ -9,6 +9,8 @@ Input job (RunPod):
   upload_url  link PUT bertanda tangan untuk menyimpan hasil (video/mp4) ke R2
   note        catatan template untuk AI penulis adegan (opsional), mis. "rokok tetap di mulut"
   lip_sync    true = mulut ikut suara/lagu; false (bawaan) = mulut diam seperti aslinya
+  outfit      "video" = baju & aksesori tetap seperti video sampel (hanya wajah & rambut diganti);
+              tidak ada / "foto" = cara asli resep: baju & aksesori ikut foto pelanggan
   resolution  "736p" (bawaan) / "480p"
   steps       4 (bawaan, LoRA DMAD 4 langkah)
   clip_seconds 10 (2 potongan untuk video 15 dtk; 1 potongan 15 dtk kehabisan memori)
@@ -74,6 +76,49 @@ def drop_no_lip_sync(w):
                 raise RuntimeError(f"resep: node {i}.{name} masih tersambung ke node lip-sync yang dibuang ({v[0]})")
 
 
+# Baju & aksesori tetap seperti video (Admin → Remix → "Tetap seperti video"). Resep OpenJutsu menulis di banyak
+# tempat bahwa baju diambil dari foto; kalimat-kalimat itu diganti di perintah tiap potongan supaya tidak ada perintah
+# yang bertentangan (penyebab baju berganti di tengah video). Teks asal: comfyui-h3-oneclick-swap build_prompt (e44a56e).
+KEEP_OUTFIT = [
+    (r"Their face, hair, body and clothing all come from <Picture (\d)>\.",
+     r"Their face and hair come from <Picture \1>; their clothing and accessories stay exactly as worn in <Video 1>."),
+    (r"The grey figures supply movement only; faces, hair, skin and clothing come from the pictures\.",
+     "The grey figures supply movement only; faces, hair and skin come from the pictures, while every replaced person keeps the clothing and accessories worn in the original <Video 1>."),
+    (r"Identities and complete outfits come from the pictures\. ",
+     "Identities come from the pictures; clothing and accessories stay as in the original <Video 1>. "),
+    (r"hair, skin tone and complete outfit remain consistent",
+     "hair and skin tone remain consistent, the clothing stays as in <Video 1>,"),
+    (r"the replaced people's identities and outfits change;",
+     "the replaced people's identities change while their clothing and accessories stay the same;"),
+    (r"Their outfits replace the original clothing completely; no face, hair, skin, costume, fabric pattern or accessory of (.+?) remains\.",
+     r"They keep exactly the clothing and accessories that \1 wears in <Video 1>; no face, hair or skin of \1 remains."),
+]
+# Deskripsi foto tanpa baju/aksesori (bawaan resep menyebut pakaian lengkap dari foto).
+DESCRIBE_FACE_ONLY = ("Describe the person in this picture for a casting sheet, in one sentence of about 30 words: apparent age and gender, "
+                      "hair, facial hair, skin tone and build. Do not mention clothing, glasses, jewellery or other accessories. No preamble, no background.")
+
+
+def keep_video_outfit(w, fill, describers):
+    """Sisipkan pengganti kalimat baju setelah node pengisi perintah (fill); semua yang membaca [fill, 0] dialihkan."""
+    for d in describers:
+        w[d]["inputs"]["prompt"] = DESCRIBE_FACE_ONLY
+    src = [fill, 0]
+    made = []
+    for pattern, repl in KEEP_OUTFIT:
+        k = str(max(int(x) for x in w if x.isdigit()) + 1)
+        w[k] = {"class_type": "RegexReplace", "inputs": {"string": src, "regex_pattern": pattern, "replace": repl, "case_insensitive": False},
+                "_meta": {"title": "Baju tetap seperti video"}}
+        made.append(k)
+        src = [k, 0]
+    for i, node in w.items():
+        if i in made:
+            continue
+        for name, v in node["inputs"].items():
+            if is_link(v) and v[0] == fill and v[1] == 0:
+                node["inputs"][name] = src
+    return src
+
+
 def build(inp, video_name, photo_name):
     w = copy.deepcopy(BASE)
     # Model versi penuh + LoRA DMAD 4 langkah (hasil yang disetujui , 1 Des 2026).
@@ -88,6 +133,7 @@ def build(inp, video_name, photo_name):
     w["2"]["inputs"]["image"] = photo_name
     w["5"]["inputs"]["video"] = video_name
     w["68"]["inputs"]["value"] = True
+    prompt_src = keep_video_outfit(w, "45", ["4"]) if inp.get("outfit") == "video" else ["45", 0]
     note = (inp.get("note") or "").strip()[:600]
     if note:
         text = NOTE_PREFIX + note
@@ -102,7 +148,7 @@ def build(inp, video_name, photo_name):
         #    karena aturannya melarang menyebut aksesori, jadi catatan juga ditempel apa adanya di sini.
         w["98"] = {
             "class_type": "StringConcatenate",
-            "inputs": {"string_a": ["45", 0], "string_b": text, "delimiter": "\n"},
+            "inputs": {"string_a": prompt_src, "string_b": text, "delimiter": "\n"},
             "_meta": {"title": "Catatan template (perintah video)"},
         }
         w["30"]["inputs"]["prompt"] = ["98", 0]
@@ -170,11 +216,15 @@ def build_advanced(inp, video_name, photo_names, roles):
     w[node_by_title(w, "Source video (people get replaced)")]["inputs"]["video"] = video_name
     w[node_by_title(w, "No lip-sync in the prompt")]["inputs"]["value"] = True
     preview = node_by_title(w, "Swap: clip prompt (what H3 gets)")
+    fill = node_by_title(w, "Swap: insert shot list into prompt")
+    if inp.get("outfit") == "video":
+        prompt_src = keep_video_outfit(w, fill, [node_by_title(w, f"Describe picture {k}") for k in range(1, n + 1)])
+    else:
+        prompt_src = [fill, 0]
     note = (inp.get("note") or "").strip()[:600]
     if note:
         text = NOTE_PREFIX + note
         writer = node_by_title(w, "Write this clip's shot list (Qwen3-VL)")
-        fill = node_by_title(w, "Swap: insert shot list into prompt")
         cond = node_by_title(w, "Swap: reference conditioning")
         top = max(int(k) for k in w if k.isdigit())
         a, b = str(top + 1), str(top + 2)
@@ -182,7 +232,7 @@ def build_advanced(inp, video_name, photo_names, roles):
         w[a] = {"class_type": "StringConcatenate", "inputs": {"string_a": w[writer]["inputs"]["prompt"], "string_b": text + " Mention this clearly in every shot.", "delimiter": "\n\n"},
                 "_meta": {"title": "Catatan template (penulis adegan)"}}
         w[writer]["inputs"]["prompt"] = [a, 0]
-        w[b] = {"class_type": "StringConcatenate", "inputs": {"string_a": [fill, 0], "string_b": text, "delimiter": "\n"}, "_meta": {"title": "Catatan template (perintah video)"}}
+        w[b] = {"class_type": "StringConcatenate", "inputs": {"string_a": prompt_src, "string_b": text, "delimiter": "\n"}, "_meta": {"title": "Catatan template (perintah video)"}}
         w[cond]["inputs"]["prompt"] = [b, 0]
         w[preview]["inputs"]["source"] = [b, 0]
     if inp.get("lip_sync"):
