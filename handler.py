@@ -187,7 +187,52 @@ def build_advanced(inp, video_name, photo_names, roles):
         w[preview]["inputs"]["source"] = [b, 0]
     if inp.get("lip_sync"):
         drop_no_lip_sync(w)
-    return w, preview
+    # Data penelusuran (hanya dibaca, tidak mengubah hasil): siapa dikenali sebagai siapa, apa yang dilihat AI, area yang diganti.
+    top = max(int(k) for k in w if k.isdigit())
+    who = str(top + 1)
+    w[who] = {"class_type": "PreviewAny", "inputs": {"source": [node_by_title(w, "Who is in the video"), 0]}, "_meta": {"title": "Penelusuran: siapa di video"}}
+    debug = {"labels": node_by_title(w, "Track labels"), "who": who,
+             "qwen_saw": node_by_title(w, "Who is each track (what Qwen saw)"), "mask": node_by_title(w, "Mask preview (white = regenerated)")}
+    return w, preview, debug
+
+
+def texts_of(h, node, limit=4000):
+    out = []
+    for v in (h.get("outputs", {}).get(node) or {}).values():
+        if isinstance(v, list):
+            out += [x[:limit] for x in v if isinstance(x, str)]
+    return out[:6]
+
+
+def images_of(h, node, n=6, side=512):
+    """Gambar pratinjau kecil (base64 JPEG) dari node PreviewImage — untuk penelusuran saja."""
+    import base64
+    import io
+    from PIL import Image
+    hasil = []
+    for img in ((h.get("outputs", {}).get(node) or {}).get("images") or [])[:n]:
+        try:
+            path = os.path.join(ROOT, img.get("type") or "temp", img.get("subfolder") or "", img["filename"])
+            im = Image.open(path).convert("RGB")
+            im.thumbnail((side, side))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=70)
+            hasil.append(base64.b64encode(buf.getvalue()).decode())
+        except Exception:  # noqa: BLE001
+            continue
+    return hasil
+
+
+def debug_of(h, nodes):
+    """Tidak pernah menggagalkan pekerjaan: tiap bagian dicoba sendiri-sendiri."""
+    hasil = {}
+    for kunci, ambil in (("track_labels", lambda: texts_of(h, nodes["labels"])), ("who_in_video", lambda: texts_of(h, nodes["who"])),
+                         ("qwen_saw", lambda: images_of(h, nodes["qwen_saw"], n=4)), ("mask", lambda: images_of(h, nodes["mask"], n=6))):
+        try:
+            hasil[kunci] = ambil()
+        except Exception as e:  # noqa: BLE001
+            hasil[kunci + "_error"] = str(e)[:200]
+    return hasil
 
 
 def prompts_of(h, node="46"):
@@ -240,13 +285,14 @@ def handler(job):
     multi_names = [f"remix_{tag}_{i + 1}.jpg" for i in range(len(urls))] if multi else []
     multi_paths = [f"{ROOT}/input/{n}" for n in multi_names]
     preview_node = "46"
+    debug_nodes = None
     t0 = time.time()
     try:
         download(inp["video_url"], video_path)
         if multi:
             for url, path in zip(urls, multi_paths):
                 download(url, path)
-            workflow, preview_node = build_advanced(inp, video_name, multi_names, inp.get("roles"))
+            workflow, preview_node, debug_nodes = build_advanced(inp, video_name, multi_names, inp.get("roles"))
         else:
             download(inp["photo_url"], photo_path)
             workflow = build(inp, video_name, photo_name)
@@ -272,6 +318,8 @@ def handler(job):
         put.raise_for_status()
         result = {"ok": True, "seconds": int(time.time() - t0), "boot_seconds": BOOT_SECONDS if first_job else 0, "gpu": GPU,
                   "prompts": prompts_of(h, preview_node), "people": len(urls) if multi else 1}
+        if debug_nodes:
+            result["debug"] = debug_of(h, debug_nodes)
         first_job = False
         cleanup([video_path, photo_path, out, *multi_paths])
         return result
