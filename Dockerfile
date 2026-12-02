@@ -20,7 +20,8 @@ RUN cd /root/ComfyUI/custom_nodes \
       if [ -f "$d/requirements.txt" ]; then pip install -q -r "$d/requirements.txt"; fi; \
     done
 
-RUN curl -sfL -o /root/simple.api.json https://raw.githubusercontent.com/D3voz/openjutsu/7fe118bb5a61fcfac0148e1bfea3dd29884dbf26/workflows/simple.api.json
+RUN curl -sfL -o /root/simple.api.json https://raw.githubusercontent.com/D3voz/openjutsu/7fe118bb5a61fcfac0148e1bfea3dd29884dbf26/workflows/simple.api.json \
+ && curl -sfL -o /root/advanced.api.json https://raw.githubusercontent.com/D3voz/openjutsu/7fe118bb5a61fcfac0148e1bfea3dd29884dbf26/workflows/advanced.api.json
 
 COPY handler.py start.sh /root/
 RUN chmod +x /root/start.sh
